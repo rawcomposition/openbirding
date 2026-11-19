@@ -1,6 +1,8 @@
 use crate::config::Config;
 use crate::js::{js_round, parse_int};
 
+use super::notify;
+
 const DISK_USAGE_THRESHOLD: f64 = 70.0;
 const KIB_PER_GIB: f64 = 1024.0 * 1024.0;
 
@@ -30,33 +32,6 @@ fn disk_usage() -> Result<DiskUsage, String> {
         used_gb: js_round(column(2).unwrap_or(f64::NAN) / KIB_PER_GIB),
         total_gb: js_round(column(1).unwrap_or(f64::NAN) / KIB_PER_GIB),
     })
-}
-
-async fn notify(
-    config: &Config,
-    title: &str,
-    message: String,
-    priority: Option<&str>,
-) -> Result<(), String> {
-    let Some(topic) = &config.system_alerts_ntfy_topic else {
-        tracing::warn!("SYSTEM_ALERTS_NTFY_TOPIC not set, skipping notification");
-        return Ok(());
-    };
-    let mut request = reqwest::Client::new()
-        .post(format!("https://ntfy.sh/{topic}"))
-        .header("Title", title)
-        .body(message);
-    if let Some(priority) = priority {
-        request = request.header("Priority", priority);
-    }
-    let response = request.send().await.map_err(|err| err.to_string())?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "ntfy request failed: {}",
-            response.status().canonical_reason().unwrap_or("")
-        ));
-    }
-    Ok(())
 }
 
 pub async fn run(config: &Config) -> Result<(), String> {
