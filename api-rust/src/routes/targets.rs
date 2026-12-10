@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Instant;
 
 use axum::body::Bytes;
@@ -6,9 +7,10 @@ use axum::extract::{Path, State};
 use axum::routing::{any, get, post};
 use axum::{Json, Router, middleware};
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{Connection, OptionalExtension, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::{Map, Value, json};
 
+use crate::db::month_sums::{self, MONTHS, MonthSums};
 use crate::db::targets::TargetsDb;
 use crate::error::{AppError, AppResult};
 use crate::http::{QueryParams, field, not_found, parse_json_body, require_targets_db};
@@ -18,16 +20,20 @@ use crate::js::{
 };
 use crate::state::SharedState;
 use crate::validators::{
-    is_location_id, parse_h3_cells, parse_location_ids_body, parse_months_body, parse_months_param,
-    parse_region_codes,
+    is_location_id, parse_area_polygon, parse_h3_cells, parse_location_ids_body, parse_months_body,
+    parse_months_param, parse_region_codes, parse_region_codes_body,
 };
 
-const MONTHS: usize = 12;
+const AREA_CELL_RES: i64 = 6;
+const AREA_CELLS_MAX: usize = 200_000;
+const AREA_CELL_REACH_KM: f64 = 4.0;
+const KM_PER_DEGREE: f64 = 111.32;
 
 pub fn routes(state: SharedState) -> Router<SharedState> {
     Router::new()
         .route("/api/v1/targets/region/{region_code}", get(region_targets))
         .route("/api/v1/targets/h3", post(h3_targets))
+        .route("/api/v1/targets/area", post(area_targets))
         .route("/api/v1/targets/locations", post(locations_targets))
         .route(
             "/api/v1/targets/location/{location_id}",
@@ -284,43 +290,275 @@ async fn h3_targets(State(state): State<SharedState>, body: Bytes) -> AppResult<
         })
         .await?;
 
+    cell_targets(&targets, refs, months, start).await
+}
+
+fn cell_refs_by_res(refs: &[(i64, i64)]) -> Vec<(i64, String)> {
+    let mut by_res: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (res, cell_ref) in refs {
+        by_res.entry(*res).or_default().push(*cell_ref);
+    }
+    by_res
+        .into_iter()
+        .map(|(res, cell_refs)| (res, json!(cell_refs).to_string()))
+        .collect()
+}
+
+async fn sum_cells(
+    targets: &Arc<TargetsDb>,
+    key_and_value: &str,
+    table: &str,
+    refs: &[(i64, i64)],
+) -> AppResult<MonthSums> {
+    let sql = format!(
+        "SELECT {}({key_and_value}) FROM {table}
+         WHERE res = ?1 AND cell_ref IN (SELECT value FROM json_each(?2))",
+        month_sums::FUNCTION_NAME
+    );
+    let scans = cell_refs_by_res(refs);
+    targets
+        .run(move |conn, _| {
+            let mut stmt = conn.prepare(&sql)?;
+            let mut sums = MonthSums::new();
+            for (res, cell_refs) in scans {
+                let blob: Vec<u8> = stmt.query_row(params![res, cell_refs], |row| row.get(0))?;
+                month_sums::merge(&mut sums, &month_sums::decode(&blob));
+            }
+            Ok(sums)
+        })
+        .await
+}
+
+fn read_summed_species_rows(
+    conn: &Connection,
+    sums: &MonthSums,
+) -> AppResult<Vec<SpeciesMonthRow>> {
+    let observed_ids: Vec<usize> = sums
+        .iter()
+        .enumerate()
+        .filter(|(_, months)| months.iter().any(|obs| *obs > 0))
+        .map(|(species_id, _)| species_id)
+        .collect();
+    let mut stmt = conn.prepare(
+        "SELECT id, code, name, sci_name, taxon_order FROM species
+         WHERE id IN (SELECT value FROM json_each(?1)) ORDER BY id",
+    )?;
+    let mut species = stmt.query([json!(observed_ids).to_string()])?;
+    let mut rows = Vec::new();
+    while let Some(row) = species.next()? {
+        let species_id: i64 = row.get(0)?;
+        let Some(months) = usize::try_from(species_id).ok().and_then(|id| sums.get(id)) else {
+            continue;
+        };
+        let code = sql_to_string(row.get_ref(1)?);
+        let (name, sci_name) = (sql_to_json(row.get_ref(2)?), sql_to_json(row.get_ref(3)?));
+        let taxon_order = sql_to_f64(row.get_ref(4)?);
+        for (month, obs) in months.iter().enumerate().filter(|(_, obs)| **obs > 0) {
+            rows.push(SpeciesMonthRow {
+                code: code.clone(),
+                name: name.clone(),
+                sci_name: sci_name.clone(),
+                taxon_order,
+                month: (month + 1) as f64,
+                obs: json!(obs),
+            });
+        }
+    }
+    Ok(rows)
+}
+
+async fn cell_targets(
+    targets: &Arc<TargetsDb>,
+    refs: Vec<(i64, i64)>,
+    months: Option<Vec<f64>>,
+    start: Instant,
+) -> AppResult<Json<Value>> {
     let mut response = Map::new();
     if refs.is_empty() {
         response.insert("items".into(), json!([]));
         response.insert("samples".into(), json!(vec![0; MONTHS]));
         response.insert("cellCount".into(), json!(0));
-        return Ok(finish_response(response, &targets, start));
+        return Ok(finish_response(response, targets, start));
     }
 
-    let ref_list = vec!["(?, ?)"; refs.len()].join(", ");
-    let params: Vec<SqlValue> = refs
-        .iter()
-        .flat_map(|(res, cell_ref)| [SqlValue::Integer(*res), SqlValue::Integer(*cell_ref)])
-        .collect();
-    let species_sql = format!(
-        "SELECT s.code, s.name, s.sci_name, s.taxon_order, o.month, SUM(o.obs) AS obs
-         FROM h3_cell_obs o
-         JOIN species s ON s.id = o.species_id
-         WHERE (o.res, o.cell_ref) IN (VALUES {ref_list})
-         GROUP BY o.species_id, o.month"
-    );
-    let samples_sql = format!(
-        "SELECT month, SUM(samples) AS samples
-         FROM h3_cell_samples
-         WHERE (res, cell_ref) IN (VALUES {ref_list})
-         GROUP BY month"
-    );
-    let species_params = params.clone();
-    let (species_rows, samples) = tokio::try_join!(
-        targets.run(move |conn, _| read_species_month_rows(conn, &species_sql, species_params)),
-        targets.run(move |conn, _| read_monthly_samples(conn, &samples_sql, params)),
+    let (obs_sums, sample_sums) = tokio::try_join!(
+        sum_cells(targets, "species_id, month, obs", "h3_cell_obs", &refs),
+        sum_cells(targets, "0, month, samples", "h3_cell_samples", &refs),
     )?;
+    let samples: Vec<Value> = sample_sums
+        .first()
+        .copied()
+        .unwrap_or([0; MONTHS])
+        .iter()
+        .map(|count| json!(count))
+        .collect();
+    let species_rows = targets
+        .run(move |conn, _| read_summed_species_rows(conn, &obs_sums))
+        .await?;
 
     let items = build_targets_items(species_rows, &samples, months.as_deref());
     response.insert("items".into(), Value::Array(items));
     response.insert("samples".into(), Value::Array(samples));
     response.insert("cellCount".into(), json!(refs.len()));
-    Ok(finish_response(response, &targets, start))
+    Ok(finish_response(response, targets, start))
+}
+
+struct CellCenter {
+    cell_ref: i64,
+    lng: f64,
+    lat: f64,
+}
+
+fn cell_region_codes(codes: &[String]) -> Vec<String> {
+    let mut cell_codes: Vec<String> = Vec::new();
+    for code in codes {
+        let cell_code = code.splitn(3, '-').take(2).collect::<Vec<_>>().join("-");
+        if !cell_codes.contains(&cell_code) {
+            cell_codes.push(cell_code);
+        }
+    }
+    cell_codes
+}
+
+fn is_point_in_polygon(lng: f64, lat: f64, polygon: &[(f64, f64)]) -> bool {
+    let mut inside = false;
+    let mut previous = polygon[polygon.len() - 1];
+    for &current in polygon {
+        let (lng_a, lat_a) = current;
+        let (lng_b, lat_b) = previous;
+        if (lat_a > lat) != (lat_b > lat)
+            && lng < (lng_b - lng_a) * (lat - lat_a) / (lat_b - lat_a) + lng_a
+        {
+            inside = !inside;
+        }
+        previous = current;
+    }
+    inside
+}
+
+fn distance_km(from: (f64, f64), to: (f64, f64)) -> f64 {
+    let mean_lat = ((from.1 + to.1) / 2.0).to_radians();
+    let east = (to.0 - from.0) * mean_lat.cos();
+    let north = to.1 - from.1;
+    (east * east + north * north).sqrt() * KM_PER_DEGREE
+}
+
+fn nearest_cell(point: (f64, f64), cells: &[CellCenter]) -> Option<i64> {
+    cells
+        .iter()
+        .map(|cell| (distance_km(point, (cell.lng, cell.lat)), cell.cell_ref))
+        .filter(|(distance, _)| *distance <= AREA_CELL_REACH_KM)
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, cell_ref)| cell_ref)
+}
+
+fn cells_in_polygon(polygon: &[(f64, f64)], cells: &[CellCenter]) -> Vec<i64> {
+    let inside: Vec<i64> = cells
+        .iter()
+        .filter(|cell| is_point_in_polygon(cell.lng, cell.lat, polygon))
+        .map(|cell| cell.cell_ref)
+        .collect();
+    if !inside.is_empty() {
+        return inside;
+    }
+    let count = polygon.len() as f64;
+    let centroid = (
+        polygon.iter().map(|point| point.0).sum::<f64>() / count,
+        polygon.iter().map(|point| point.1).sum::<f64>() / count,
+    );
+    let mut touched: Vec<i64> = Vec::new();
+    for point in polygon.iter().copied().chain([centroid]) {
+        if let Some(cell_ref) = nearest_cell(point, cells)
+            && !touched.contains(&cell_ref)
+        {
+            touched.push(cell_ref);
+        }
+    }
+    touched
+}
+
+fn read_cell_centers(
+    conn: &Connection,
+    polygon: &[(f64, f64)],
+    region_codes: Option<&[String]>,
+) -> AppResult<Vec<CellCenter>> {
+    let lngs = polygon.iter().map(|point| point.0);
+    let lats = polygon.iter().map(|point| point.1);
+    let (min_lng, max_lng) = (
+        lngs.clone().fold(f64::MAX, f64::min),
+        lngs.fold(f64::MIN, f64::max),
+    );
+    let (min_lat, max_lat) = (
+        lats.clone().fold(f64::MAX, f64::min),
+        lats.fold(f64::MIN, f64::max),
+    );
+    let lat_reach = AREA_CELL_REACH_KM / KM_PER_DEGREE;
+    let widest_lat = min_lat.abs().max(max_lat.abs()).min(89.0);
+    let lng_reach = lat_reach / widest_lat.to_radians().cos();
+
+    let mut params: Vec<SqlValue> = vec![
+        SqlValue::Integer(AREA_CELL_RES),
+        SqlValue::Real(min_lat - lat_reach),
+        SqlValue::Real(max_lat + lat_reach),
+        SqlValue::Real(min_lng - lng_reach),
+        SqlValue::Real(max_lng + lng_reach),
+    ];
+    let region_clause = match region_codes {
+        Some(codes) => {
+            params.extend(codes.iter().flat_map(|code| {
+                [
+                    SqlValue::Text(code.clone()),
+                    SqlValue::Text(format!("{code}-%")),
+                ]
+            }));
+            let conditions =
+                vec!["region_code = ? OR region_code LIKE ?"; codes.len()].join(" OR ");
+            format!(" AND ({conditions})")
+        }
+        None => String::new(),
+    };
+    let sql = format!(
+        "SELECT cell_ref, lng, lat FROM h3_cells
+         WHERE res = ? AND lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?{region_clause}"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let cells = stmt
+        .query_map(params_from_iter(params), |row| {
+            Ok(CellCenter {
+                cell_ref: row.get(0)?,
+                lng: row.get(1)?,
+                lat: row.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(cells)
+}
+
+async fn area_targets(State(state): State<SharedState>, body: Bytes) -> AppResult<Json<Value>> {
+    let body = parse_json_body(&body, "Request body must be JSON")?;
+    let polygon = parse_area_polygon(field(&body, "polygon"))?;
+    let region_codes =
+        parse_region_codes_body(field(&body, "region"))?.map(|codes| cell_region_codes(&codes));
+    let months = parse_months_body(field(&body, "months"))?;
+    let targets = state.targets.require()?;
+    let start = Instant::now();
+
+    let cell_refs = targets
+        .run(move |conn, _| {
+            let cells = read_cell_centers(conn, &polygon, region_codes.as_deref())?;
+            Ok(cells_in_polygon(&polygon, &cells))
+        })
+        .await?;
+    if cell_refs.len() > AREA_CELLS_MAX {
+        return Err(AppError::bad_request(
+            "polygon covers too large an area — use an eBird region for areas this large",
+        ));
+    }
+    let refs = cell_refs
+        .into_iter()
+        .map(|cell_ref| (AREA_CELL_RES, cell_ref))
+        .collect();
+    cell_targets(&targets, refs, months, start).await
 }
 
 async fn location_targets(
@@ -479,6 +717,45 @@ mod tests {
         assert_eq!(round_frequency(12.5), 13.0);
         assert_eq!(round_frequency(0.55), 0.6);
         assert_eq!(round_frequency(0.0149), 0.01);
+    }
+
+    #[test]
+    fn cell_regions_stop_at_subnational1() {
+        let codes = ["US-CA", "US-AZ-013", "US-AZ-019", "CR"].map(String::from);
+        assert_eq!(cell_region_codes(&codes), vec!["US-CA", "US-AZ", "CR"]);
+    }
+
+    #[test]
+    fn cell_refs_group_by_resolution() {
+        let mut groups = cell_refs_by_res(&[(6, 3), (4, 7), (6, 1)]);
+        groups.sort();
+        assert_eq!(
+            groups,
+            vec![(4, "[7]".to_string()), (6, "[3,1]".to_string())]
+        );
+    }
+
+    #[test]
+    fn polygon_selects_cells_by_center() {
+        let cell = |cell_ref: i64, lng: f64, lat: f64| CellCenter { cell_ref, lng, lat };
+        let cells = vec![
+            cell(1, -84.0, 10.0),
+            cell(2, -83.9, 10.0),
+            cell(3, -80.0, 10.0),
+        ];
+        let square = [
+            (-84.05, 9.95),
+            (-83.85, 9.95),
+            (-83.85, 10.05),
+            (-84.05, 10.05),
+        ];
+        assert_eq!(cells_in_polygon(&square, &cells), vec![1, 2]);
+
+        let sliver = [(-84.012, 10.011), (-84.011, 10.011), (-84.011, 10.012)];
+        assert_eq!(cells_in_polygon(&sliver, &cells), vec![1]);
+
+        let open_ocean = [(-90.0, 0.0), (-89.99, 0.0), (-89.99, 0.01)];
+        assert!(cells_in_polygon(&open_ocean, &cells).is_empty());
     }
 
     #[test]

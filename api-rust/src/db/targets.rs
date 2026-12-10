@@ -13,6 +13,7 @@ use crate::error::{AppError, AppResult};
 use crate::js::{sql_to_json, sql_to_opt_string, sql_to_string};
 
 use super::main::SqlitePool;
+use super::month_sums;
 
 const REQUIRED_TABLES: [&str; 11] = [
     "hotspots",
@@ -118,7 +119,8 @@ impl TargetsDb {
             .with_init(|conn| {
                 conn.execute_batch(&format!(
                     "PRAGMA query_only = ON; PRAGMA mmap_size = {MMAP_SIZE}; PRAGMA cache_size = -{CACHE_SIZE_KIB};"
-                ))
+                ))?;
+                month_sums::register(conn)
             });
         let size = pool_size();
         let pool = r2d2::Pool::builder()

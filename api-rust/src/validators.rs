@@ -10,6 +10,8 @@ use crate::js::{is_integer, is_nullish, js_trim, str_to_number, to_js_string, to
 const LIMIT_DEFAULT: f64 = 200.0;
 const LOCATION_IDS_MAX: usize = 500;
 const H3_CELLS_MAX: usize = 3000;
+const AREA_POLYGON_POINTS_MIN: usize = 3;
+const AREA_POLYGON_POINTS_MAX: usize = 200;
 const REGION_CODES_MAX: usize = 20;
 const BEST_HOTSPOTS_LIMIT_DEFAULT: f64 = 100.0;
 const BEST_HOTSPOTS_LIMIT_MAX: f64 = 500.0;
@@ -140,6 +142,49 @@ pub fn parse_h3_cells(value: Option<&Value>) -> AppResult<Vec<i64>> {
         }
     }
     Ok(cells)
+}
+
+pub fn parse_area_polygon(value: Option<&Value>) -> AppResult<Vec<(f64, f64)>> {
+    let invalid = || {
+        AppError::bad_request(format!(
+            "polygon must be an array of {AREA_POLYGON_POINTS_MIN} to {AREA_POLYGON_POINTS_MAX} [lng, lat] points"
+        ))
+    };
+    let Some(Value::Array(items)) = value else {
+        return Err(invalid());
+    };
+    let mut points = Vec::with_capacity(items.len());
+    for item in items {
+        let Some([lng, lat]) = item.as_array().map(Vec::as_slice) else {
+            return Err(invalid());
+        };
+        let (lng, lat) = (
+            lng.as_f64().unwrap_or(f64::NAN),
+            lat.as_f64().unwrap_or(f64::NAN),
+        );
+        if !(-180.0..=180.0).contains(&lng) || !(-90.0..=90.0).contains(&lat) {
+            return Err(invalid());
+        }
+        points.push((lng, lat));
+    }
+    if points.len() > 1 && points.first() == points.last() {
+        points.pop();
+    }
+    if !(AREA_POLYGON_POINTS_MIN..=AREA_POLYGON_POINTS_MAX).contains(&points.len()) {
+        return Err(invalid());
+    }
+    Ok(points)
+}
+
+pub fn parse_region_codes_body(value: Option<&Value>) -> AppResult<Option<Vec<String>>> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) if raw.is_empty() => Ok(None),
+        Some(Value::String(raw)) => parse_region_codes(raw).map(Some),
+        Some(_) => Err(AppError::bad_request(
+            "region must be comma-separated eBird region codes like US, US-CA, or US-CA-065",
+        )),
+    }
 }
 
 pub fn parse_region_codes(raw: &str) -> AppResult<Vec<String>> {
@@ -505,6 +550,46 @@ mod tests {
             message(parse_resolution(None, &[3, 4]).unwrap_err()),
             "resolution must be one of 3, 4"
         );
+    }
+
+    #[test]
+    fn area_polygons() {
+        let triangle = json!([[-84.0, 10.0], [-83.0, 10.0], [-83.5, 11.0]]);
+        assert_eq!(parse_area_polygon(Some(&triangle)).unwrap().len(), 3);
+        let closed = json!([[-84.0, 10.0], [-83.0, 10.0], [-83.5, 11.0], [-84.0, 10.0]]);
+        assert_eq!(
+            parse_area_polygon(Some(&closed)).unwrap(),
+            vec![(-84.0, 10.0), (-83.0, 10.0), (-83.5, 11.0)]
+        );
+        assert!(parse_area_polygon(None).is_err());
+        assert!(parse_area_polygon(Some(&json!([[-84.0, 10.0], [-83.0, 10.0]]))).is_err());
+        assert!(
+            parse_area_polygon(Some(&json!([[-184.0, 10.0], [-83.0, 10.0], [-83.5, 11.0]])))
+                .is_err()
+        );
+        assert!(
+            parse_area_polygon(Some(&json!([[-84.0, "10"], [-83.0, 10.0], [-83.5, 11.0]])))
+                .is_err()
+        );
+        assert!(
+            parse_area_polygon(Some(&json!([
+                [-84.0, 10.0, 5.0],
+                [-83.0, 10.0],
+                [-83.5, 11.0]
+            ])))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn region_codes_body() {
+        assert_eq!(parse_region_codes_body(None).unwrap(), None);
+        assert_eq!(parse_region_codes_body(Some(&json!(""))).unwrap(), None);
+        assert_eq!(
+            parse_region_codes_body(Some(&json!("US-CA,US-AZ-013"))).unwrap(),
+            Some(vec!["US-CA".to_string(), "US-AZ-013".to_string()])
+        );
+        assert!(parse_region_codes_body(Some(&json!(["US"]))).is_err());
     }
 
     #[test]
