@@ -26,7 +26,7 @@ use crate::validators::{
 };
 
 const AREA_CELL_RES: i64 = 6;
-const AREA_CELLS_MAX: usize = 200_000;
+const AREA_CELLS_MAX: usize = 100_000;
 const AREA_CELL_REACH_KM: f64 = 4.0;
 const KM_PER_DEGREE: f64 = 111.32;
 
