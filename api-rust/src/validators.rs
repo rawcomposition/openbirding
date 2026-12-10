@@ -12,7 +12,8 @@ const LOCATION_IDS_MAX: usize = 500;
 const H3_CELLS_MAX: usize = 3000;
 const AREA_POLYGON_POINTS_MIN: usize = 3;
 const AREA_POLYGON_POINTS_MAX: usize = 200;
-const REGION_CODES_MAX: usize = 20;
+pub const REGION_CODES_MAX: usize = 20;
+const REGION_CODES_BODY_MAX: usize = 500;
 const BEST_HOTSPOTS_LIMIT_DEFAULT: f64 = 100.0;
 const BEST_HOTSPOTS_LIMIT_MAX: f64 = 500.0;
 const FREQUENCY_DEFAULT: f64 = 0.05;
@@ -180,7 +181,7 @@ pub fn parse_region_codes_body(value: Option<&Value>) -> AppResult<Option<Vec<St
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(raw)) if raw.is_empty() => Ok(None),
-        Some(Value::String(raw)) => parse_region_codes(raw).map(Some),
+        Some(Value::String(raw)) => parse_region_codes_up_to(raw, REGION_CODES_BODY_MAX).map(Some),
         Some(_) => Err(AppError::bad_request(
             "region must be comma-separated eBird region codes like US, US-CA, or US-CA-065",
         )),
@@ -188,6 +189,10 @@ pub fn parse_region_codes_body(value: Option<&Value>) -> AppResult<Option<Vec<St
 }
 
 pub fn parse_region_codes(raw: &str) -> AppResult<Vec<String>> {
+    parse_region_codes_up_to(raw, REGION_CODES_MAX)
+}
+
+fn parse_region_codes_up_to(raw: &str, max: usize) -> AppResult<Vec<String>> {
     let raw_codes: Vec<String> = raw
         .split(',')
         .map(|s| js_trim(s).to_uppercase())
@@ -198,8 +203,10 @@ pub fn parse_region_codes(raw: &str) -> AppResult<Vec<String>> {
             "At least one region code is required",
         ));
     }
-    if raw_codes.len() > REGION_CODES_MAX {
-        return Err(AppError::bad_request("Maximum 20 region codes allowed"));
+    if raw_codes.len() > max {
+        return Err(AppError::bad_request(format!(
+            "Maximum {max} region codes allowed"
+        )));
     }
     if raw_codes.iter().any(|code| !REGION_CODE_RE.is_match(code)) {
         return Err(AppError::bad_request(
@@ -590,6 +597,16 @@ mod tests {
             Some(vec!["US-CA".to_string(), "US-AZ-013".to_string()])
         );
         assert!(parse_region_codes_body(Some(&json!(["US"]))).is_err());
+        let counties = (0..21)
+            .map(|i| format!("US-TX-{i:03}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(
+            parse_region_codes_body(Some(&json!(counties)))
+                .unwrap()
+                .map(|codes| codes.len()),
+            Some(21)
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
+use axum::http::StatusCode;
 use axum::routing::{any, get, post};
 use axum::{Json, Router, middleware};
 use rusqlite::types::Value as SqlValue;
@@ -20,8 +21,8 @@ use crate::js::{
 };
 use crate::state::SharedState;
 use crate::validators::{
-    is_location_id, parse_area_polygon, parse_h3_cells, parse_location_ids_body, parse_months_body,
-    parse_months_param, parse_region_codes, parse_region_codes_body,
+    REGION_CODES_MAX, is_location_id, parse_area_polygon, parse_h3_cells, parse_location_ids_body,
+    parse_months_body, parse_months_param, parse_region_codes, parse_region_codes_body,
 };
 
 const AREA_CELL_RES: i64 = 6;
@@ -539,6 +540,14 @@ async fn area_targets(State(state): State<SharedState>, body: Bytes) -> AppResul
     let polygon = parse_area_polygon(field(&body, "polygon"))?;
     let region_codes =
         parse_region_codes_body(field(&body, "region"))?.map(|codes| cell_region_codes(&codes));
+    if region_codes
+        .as_ref()
+        .is_some_and(|codes| codes.len() > REGION_CODES_MAX)
+    {
+        return Err(AppError::bad_request(format!(
+            "Maximum {REGION_CODES_MAX} region codes allowed"
+        )));
+    }
     let months = parse_months_body(field(&body, "months"))?;
     let targets = state.targets.require()?;
     let start = Instant::now();
@@ -550,7 +559,8 @@ async fn area_targets(State(state): State<SharedState>, body: Bytes) -> AppResul
         })
         .await?;
     if cell_refs.len() > AREA_CELLS_MAX {
-        return Err(AppError::bad_request(
+        return Err(AppError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
             "polygon covers too large an area — use an eBird region for areas this large",
         ));
     }
