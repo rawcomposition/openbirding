@@ -358,9 +358,6 @@ async fn hotspots(State(state): State<SharedState>, body: Bytes) -> AppResult<Js
             "region is required when months are selected",
         ));
     }
-    if months.is_some() && bbox.is_some() {
-        return Err(AppError::bad_request("bbox cannot be combined with months"));
-    }
 
     let index = state.occurrences.get().await?;
     let month_settings = match &months {
@@ -395,6 +392,7 @@ async fn hotspots(State(state): State<SharedState>, body: Bytes) -> AppResult<Js
                         frequency: bucket_frequency,
                         min_checklists,
                         region_codes,
+                        bbox,
                         limit,
                     },
                 )

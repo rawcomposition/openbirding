@@ -768,6 +768,7 @@ mod tests {
                 frequency,
                 min_checklists,
                 region_codes: &regions,
+                bbox: None,
                 limit: 10,
             };
         let summarize = |query: MonthHotspotQuery<'_>| {
@@ -796,6 +797,41 @@ mod tests {
         let (items, candidates) = summarize(query(&[3], 0.05, 1.0));
         assert_eq!(candidates, 1);
         assert_eq!(items, vec![("L4".to_string(), 1, 1, 60)]);
+    }
+
+    #[test]
+    fn month_hotspots_filter_by_bbox() {
+        let (_dir, path) = fixture();
+        let index = load_index(&path, 4.0).unwrap();
+        let settings = index.months.unwrap();
+        let seen = index.resolve_species(&[input("amerob")]);
+        let regions = vec!["US".to_string()];
+        let ids_in = |min_lng: f64, max_lng: f64| {
+            let query = MonthHotspotQuery {
+                seen: &seen,
+                months: &[1, 2],
+                frequency: 0.2,
+                min_checklists: 1.0,
+                region_codes: &regions,
+                bbox: Some(BoundingBox {
+                    min_lng,
+                    min_lat: 10.0,
+                    max_lng,
+                    max_lat: 12.0,
+                }),
+                limit: 10,
+            };
+            let (items, candidates) = index.query_month_hotspots(settings, &query).unwrap();
+            let ids: Vec<String> = items.iter().map(|i| i.id.to_string()).collect();
+            (ids, candidates)
+        };
+
+        assert_eq!(ids_in(160.0, 175.0), (vec!["L1".to_string()], 1));
+        assert_eq!(
+            ids_in(165.0, -165.0),
+            (vec!["L1".to_string(), "L2".to_string()], 2)
+        );
+        assert_eq!(ids_in(-10.0, 10.0), (Vec::<String>::new(), 0));
     }
 
     #[test]
