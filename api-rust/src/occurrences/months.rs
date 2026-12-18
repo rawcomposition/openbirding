@@ -9,7 +9,6 @@ use crate::validators::BoundingBox;
 
 pub const MONTHS_IN_YEAR: usize = 12;
 const MMAP_SIZE: i64 = 1 << 40;
-const BBOX_PARAM_COUNT: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MonthSettings {
