@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS "pack_downloads" (
   "app_platform" text,
   "app_environment" text,
   "user_agent" text,
+  "pack_version" text,
   "created_at" text default CURRENT_TIMESTAMP not null,
   constraint "fk_pack_downloads_pack" foreign key ("pack_id") references "packs" ("id") on delete cascade
 );
@@ -116,8 +117,21 @@ pub fn setup_database(conn: &Connection) -> AppResult<()> {
         )));
     }
     conn.execute_batch(SCHEMA)?;
+    add_pack_version_column(conn)?;
     setup_regions_fts(conn)?;
     tracing::info!("Main database setup complete");
+    Ok(())
+}
+
+fn add_pack_version_column(conn: &Connection) -> AppResult<()> {
+    let exists: bool = conn.query_row(
+        "select exists (select 1 from pragma_table_info('pack_downloads') where name = 'pack_version')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        conn.execute_batch(r#"ALTER TABLE "pack_downloads" ADD COLUMN "pack_version" text"#)?;
+    }
     Ok(())
 }
 
@@ -136,4 +150,40 @@ pub fn setup_regions_fts(conn: &Connection) -> AppResult<()> {
         INSERT INTO regions_fts(regions_fts) VALUES('optimize');",
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adds_pack_version_to_existing_downloads_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"CREATE TABLE "pack_downloads" ("id" integer primary key, "pack_region" text not null);
+               INSERT INTO "pack_downloads" ("pack_region") VALUES ('US-OH');"#,
+        )
+        .unwrap();
+
+        add_pack_version_column(&conn).unwrap();
+        add_pack_version_column(&conn).unwrap();
+
+        let row: (String, Option<String>) = conn
+            .query_row(
+                r#"select "pack_region", "pack_version" from "pack_downloads""#,
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("US-OH".to_string(), None));
+    }
+
+    #[test]
+    fn fresh_schema_already_has_pack_version() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        add_pack_version_column(&conn).unwrap();
+        conn.prepare(r#"select "pack_version" from "pack_downloads""#)
+            .unwrap();
+    }
 }

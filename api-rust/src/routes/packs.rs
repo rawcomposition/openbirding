@@ -62,6 +62,7 @@ struct DownloadHeaders {
     app_environment: Option<String>,
     method: Option<String>,
     user_agent: Option<String>,
+    pack_version: Option<String>,
 }
 
 impl DownloadHeaders {
@@ -78,6 +79,7 @@ impl DownloadHeaders {
             app_environment: text("App-Environment"),
             method: text("Download-Method"),
             user_agent: text("User-Agent"),
+            pack_version: text("Pack-Version"),
         }
     }
 }
@@ -102,8 +104,8 @@ async fn record_download(
                 return Err(AppError::not_found("Pack not found"));
             };
             conn.execute(
-                r#"insert into "pack_downloads" ("pack_id", "pack_region", "method", "app_version", "app_platform", "app_environment", "user_agent")
-                   values (?, ?, ?, ?, ?, ?, ?)"#,
+                r#"insert into "pack_downloads" ("pack_id", "pack_region", "method", "app_version", "app_platform", "app_environment", "user_agent", "pack_version")
+                   values (?, ?, ?, ?, ?, ?, ?, ?)"#,
                 params![
                     id.as_i64(),
                     region,
@@ -111,7 +113,8 @@ async fn record_download(
                     download.app_version,
                     download.app_platform,
                     download.app_environment,
-                    download.user_agent
+                    download.user_agent,
+                    download.pack_version
                 ],
             )?;
             Ok(region)

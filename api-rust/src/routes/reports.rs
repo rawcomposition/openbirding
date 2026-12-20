@@ -67,7 +67,8 @@ async fn downloads(State(state): State<SharedState>) -> AppResult<Response> {
             let mut stmt = conn.prepare(&format!(
                 r#"select "pack_downloads"."id", "pack_downloads"."pack_region", "regions"."long_name",
                           "pack_downloads"."method", "pack_downloads"."app_version", "pack_downloads"."app_platform",
-                          "pack_downloads"."app_environment", "pack_downloads"."user_agent", "pack_downloads"."created_at"
+                          "pack_downloads"."app_environment", "pack_downloads"."user_agent", "pack_downloads"."created_at",
+                          "pack_downloads"."pack_version"
                    from "pack_downloads" left join "regions" on "pack_downloads"."pack_region" = "regions"."id"
                    order by "pack_downloads"."created_at" desc limit {DOWNLOADS_LIMIT}"#
             ))?;
@@ -87,9 +88,11 @@ async fn downloads(State(state): State<SharedState>) -> AppResult<Response> {
       <td>{}</td>
       <td>{}</td>
       <td>{}</td>
+      <td>{}</td>
     </tr>",
                         escape_html(&sql_to_string(row.get_ref(0)?)),
                         escape_html(&pack.unwrap_or_default()),
+                        or_dash(text(9)?),
                         or_dash(text(3)?),
                         or_dash(text(4)?),
                         or_dash(text(5)?),
@@ -105,8 +108,9 @@ async fn downloads(State(state): State<SharedState>) -> AppResult<Response> {
     let headers = [
         "ID",
         "Pack",
+        "Pack Version",
         "Method",
-        "Version",
+        "App Version",
         "Platform",
         "Environment",
         "User Agent",
