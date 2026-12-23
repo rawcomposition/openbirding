@@ -42,6 +42,8 @@ const HOTSPOT_DETAIL_KEYS: [&str; 10] = [
     "numSpecies",
     "numChecklists",
 ];
+const EARLY_EXIT_HOTSPOT_BUDGET: i64 = 40_000;
+const FULL_SCAN_HOTSPOTS_PER_SPECIES_ROW: i64 = 2;
 const MONTHS_MESSAGE: &str = "months must be an array of values between 1 and 12";
 
 pub fn routes(state: SharedState) -> Router<SharedState> {
@@ -134,7 +136,7 @@ async fn hotspots_in_bbox(
 fn region_match_clause(codes: &[String]) -> (String, Vec<SqlValue>) {
     let clause = codes
         .iter()
-        .map(|_| r#""hotspots"."region_code" = ? or "hotspots"."region_code" like ?"#)
+        .map(|_| r#""hotspots"."region_code" = ? or ("hotspots"."region_code" >= ? and "hotspots"."region_code" < ?)"#)
         .collect::<Vec<_>>()
         .join(" or ");
     let params = codes
@@ -142,7 +144,8 @@ fn region_match_clause(codes: &[String]) -> (String, Vec<SqlValue>) {
         .flat_map(|code| {
             [
                 SqlValue::Text(code.clone()),
-                SqlValue::Text(format!("{code}-%")),
+                SqlValue::Text(format!("{code}-")),
+                SqlValue::Text(format!("{code}.")),
             ]
         })
         .collect();
@@ -298,6 +301,61 @@ fn hotspot_filters(options: &SpeciesHotspotsOptions) -> AppResult<WhereFilters> 
     Ok(WhereFilters { sql, params })
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum JoinOrder {
+    SpeciesFirst,
+    HotspotsFirst,
+}
+
+#[derive(Clone, Copy)]
+enum SpeciesScan {
+    StopsAtLimit,
+    ReadsEveryRow,
+}
+
+fn choose_join_order(
+    conn: &Connection,
+    species_id: i64,
+    filters: &WhereFilters,
+    species_scan: SpeciesScan,
+) -> AppResult<JoinOrder> {
+    if filters.sql.is_empty() {
+        return Ok(JoinOrder::SpeciesFirst);
+    }
+    let species_rows: i64 = conn.query_row(
+        r#"select count(*) from "year_obs" where "species_id" = ?"#,
+        [species_id],
+        |row| row.get(0),
+    )?;
+    let hotspot_budget = match species_scan {
+        SpeciesScan::StopsAtLimit => species_rows.min(EARLY_EXIT_HOTSPOT_BUDGET),
+        SpeciesScan::ReadsEveryRow => species_rows * FULL_SCAN_HOTSPOTS_PER_SPECIES_ROW,
+    };
+    let mut params = filters.params.clone();
+    params.push(SqlValue::Integer(hotspot_budget));
+    let filtered_hotspots: i64 = conn.query_row(
+        &format!(
+            r#"select count(*) from (select 1 from "hotspots" where {} limit ?)"#,
+            filters.sql.trim_start_matches(" and ")
+        ),
+        params_from_iter(params),
+        |row| row.get(0),
+    )?;
+    Ok(if filtered_hotspots < hotspot_budget {
+        JoinOrder::HotspotsFirst
+    } else {
+        JoinOrder::SpeciesFirst
+    })
+}
+
+fn fixed_order_join(obs_table: &str, join_order: JoinOrder) -> String {
+    let (first, second) = match join_order {
+        JoinOrder::SpeciesFirst => (obs_table, "hotspots"),
+        JoinOrder::HotspotsFirst => ("hotspots", obs_table),
+    };
+    format!(r#""{first}" cross join "{second}" on "{obs_table}"."location_id" = "hotspots"."id""#)
+}
+
 const HOTSPOT_SELECT: &str = r#""hotspots"."id", "hotspots"."name", "hotspots"."country_code", "hotspots"."subnational1_code", "hotspots"."subnational2_code", "hotspots"."lat", "hotspots"."lng""#;
 
 fn query_rows(
@@ -325,8 +383,11 @@ fn fetch_get_rows(
     } else {
         "year_obs"
     };
+    let filters = hotspot_filters(options)?;
+    let join_order = choose_join_order(conn, species_id, &filters, SpeciesScan::StopsAtLimit)?;
     let mut sql = format!(
-        r#"select {HOTSPOT_SELECT}, "{table}"."obs", "{table}"."samples", "{table}"."score" from "{table}" inner join "hotspots" on "{table}"."location_id" = "hotspots"."id" where "{table}"."species_id" = ?"#
+        r#"select {HOTSPOT_SELECT}, "{table}"."obs", "{table}"."samples", "{table}"."score" from {} where "{table}"."species_id" = ?"#,
+        fixed_order_join(table, join_order)
     );
     let mut params = vec![SqlValue::Integer(species_id)];
     if let Some(month) = options.months.as_ref().and_then(|m| m.first()) {
@@ -337,7 +398,6 @@ fn fetch_get_rows(
         sql.push_str(&format!(r#" and "{table}"."obs" >= ?"#));
         params.push(integer_param(min));
     }
-    let filters = hotspot_filters(options)?;
     sql.push_str(&filters.sql);
     params.extend(filters.params);
     sql.push_str(r#" order by "score" desc limit ?"#);
@@ -351,6 +411,13 @@ fn fetch_post_rows(
     options: &SpeciesHotspotsOptions,
 ) -> AppResult<Vec<HotspotRow>> {
     let use_best = options.sort_by == Some(SortBy::Best);
+    let filters = hotspot_filters(options)?;
+    let species_scan = if use_best && options.months.is_none() {
+        SpeciesScan::StopsAtLimit
+    } else {
+        SpeciesScan::ReadsEveryRow
+    };
+    let join_order = choose_join_order(conn, species_id, &filters, species_scan)?;
     let mut params = Vec::new();
 
     let mut sql = if let Some(months) = &options.months {
@@ -372,30 +439,35 @@ fn fetch_post_rows(
             ));
             params.extend(month_params.iter().cloned());
         }
+        let (species_obs_tables, species_obs_filters, joined_filters) = match join_order {
+            JoinOrder::HotspotsFirst => (
+                fixed_order_join("month_obs", join_order),
+                Some(&filters),
+                None,
+            ),
+            JoinOrder::SpeciesFirst => (r#""month_obs""#.to_string(), None, Some(&filters)),
+        };
         select.push_str(&format!(
-            r#" from (select "month_obs"."location_id", SUM(month_obs.obs) as "obs", SUM(month_obs.score * month_obs.samples) as "weighted_score" from "month_obs" as "month_obs" where "month_obs"."species_id" = ? and month_obs.month IN ({}) group by "month_obs"."location_id") as "species_obs" inner join "hotspots" on "species_obs"."location_id" = "hotspots"."id""#,
-            placeholders(months.len())
+            r#" from (select "month_obs"."location_id", SUM(month_obs.obs) as "obs", SUM(month_obs.score * month_obs.samples) as "weighted_score" from {species_obs_tables} where "month_obs"."species_id" = ? and month_obs.month IN ({}){} group by "month_obs"."location_id") as "species_obs" inner join "hotspots" on "species_obs"."location_id" = "hotspots"."id""#,
+            placeholders(months.len()),
+            species_obs_filters.map_or("", |f| f.sql.as_str())
         ));
         params.push(SqlValue::Integer(species_id));
         params.extend(month_params);
+        if let Some(filters) = species_obs_filters {
+            params.extend(filters.params.iter().cloned());
+        }
         let mut conditions: Vec<&str> = Vec::new();
         if let Some(min) = options.min_observations {
             conditions.push(r#""species_obs"."obs" >= ?"#);
             params.push(integer_param(min));
         }
-        let filters = hotspot_filters(options)?;
-        let mut where_sql = conditions.join(" and ");
-        if !filters.sql.is_empty() {
-            let rest = filters.sql.trim_start_matches(" and ");
-            if where_sql.is_empty() {
-                where_sql = rest.to_string();
-            } else {
-                where_sql = format!("{where_sql} and {rest}");
-            }
+        if let Some(filters) = joined_filters.filter(|f| !f.sql.is_empty()) {
+            conditions.push(filters.sql.trim_start_matches(" and "));
+            params.extend(filters.params.iter().cloned());
         }
-        params.extend(filters.params);
-        if !where_sql.is_empty() {
-            select.push_str(&format!(" where {where_sql}"));
+        if !conditions.is_empty() {
+            select.push_str(&format!(" where {}", conditions.join(" and ")));
         }
         let order = if use_best {
             r#" order by score desc, "species_obs"."obs" desc"#
@@ -411,14 +483,14 @@ fn fetch_post_rows(
             ""
         };
         let mut select = format!(
-            r#"select {HOTSPOT_SELECT}, "year_obs"."obs", "year_obs"."samples"{score_column} from "year_obs" as "year_obs" inner join "hotspots" on "year_obs"."location_id" = "hotspots"."id" where "year_obs"."species_id" = ?"#
+            r#"select {HOTSPOT_SELECT}, "year_obs"."obs", "year_obs"."samples"{score_column} from {} where "year_obs"."species_id" = ?"#,
+            fixed_order_join("year_obs", join_order)
         );
         params.push(SqlValue::Integer(species_id));
         if let Some(min) = options.min_observations {
             select.push_str(r#" and "year_obs"."obs" >= ?"#);
             params.push(integer_param(min));
         }
-        let filters = hotspot_filters(options)?;
         select.push_str(&filters.sql);
         params.extend(filters.params);
         let order = if use_best {
