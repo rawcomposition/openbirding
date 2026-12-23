@@ -90,27 +90,6 @@ struct SpeciesMonthRow {
     obs: Value,
 }
 
-fn read_species_month_rows(
-    conn: &Connection,
-    sql: &str,
-    params: Vec<SqlValue>,
-) -> AppResult<Vec<SpeciesMonthRow>> {
-    let mut stmt = conn.prepare(sql)?;
-    let rows = stmt
-        .query_map(params_from_iter(params), |row| {
-            Ok(SpeciesMonthRow {
-                code: sql_to_string(row.get_ref(0)?),
-                name: sql_to_json(row.get_ref(1)?),
-                sci_name: sql_to_json(row.get_ref(2)?),
-                taxon_order: sql_to_f64(row.get_ref(3)?),
-                month: sql_to_f64(row.get_ref(4)?),
-                obs: sql_to_json(row.get_ref(5)?),
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
-}
-
 fn read_monthly_samples(
     conn: &Connection,
     sql: &str,
@@ -243,11 +222,10 @@ async fn region_targets(
     let (subquery, params) = region_id_subquery(&region_codes);
 
     let species_sql = format!(
-        "SELECT s.code, s.name, s.sci_name, s.taxon_order, rmo.month, SUM(rmo.obs) AS obs
-         FROM region_month_obs rmo
-         JOIN species s ON s.id = rmo.species_id
-         WHERE rmo.region_id IN ({subquery})
-         GROUP BY rmo.species_id, rmo.month"
+        "SELECT {}(species_id, month, obs)
+         FROM region_month_obs
+         WHERE region_id IN ({subquery})",
+        month_sums::FUNCTION_NAME
     );
     let samples_sql = format!(
         "SELECT month, SUM(samples) AS samples
@@ -257,7 +235,13 @@ async fn region_targets(
     );
     let species_params = params.clone();
     let (species_rows, samples) = tokio::try_join!(
-        targets.run(move |conn, _| read_species_month_rows(conn, &species_sql, species_params)),
+        targets.run(move |conn, _| {
+            let blob: Vec<u8> =
+                conn.query_row(&species_sql, params_from_iter(species_params), |row| {
+                    row.get(0)
+                })?;
+            read_summed_species_rows(conn, &month_sums::decode(&blob))
+        }),
         targets.run(move |conn, _| read_monthly_samples(conn, &samples_sql, params)),
     )?;
 

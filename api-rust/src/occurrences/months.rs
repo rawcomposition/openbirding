@@ -9,6 +9,7 @@ use crate::validators::BoundingBox;
 
 pub const MONTHS_IN_YEAR: usize = 12;
 const MMAP_SIZE: i64 = 1 << 40;
+const CHAR_AFTER_HYPHEN: char = '.';
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MonthSettings {
@@ -71,7 +72,8 @@ fn scope_cte(months: &[u8], region_count: usize, bbox: Option<&BoundingBox>) -> 
     let regions = (1..=region_count)
         .map(|i| {
             format!(
-                "l.region_code = ?{i} OR substr(l.region_code, 1, length(?{i}) + 1) = ?{i} || '-'"
+                "l.region_code = ?{i}
+                 OR (l.region_code >= ?{i} || '-' AND l.region_code < ?{i} || '{CHAR_AFTER_HYPHEN}')"
             )
         })
         .collect::<Vec<_>>()
